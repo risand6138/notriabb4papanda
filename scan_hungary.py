@@ -12,9 +12,81 @@ import json
 import csv
 import time
 import sys
+import signal
 import logging
 from typing import List
 from minecraft_scanner import MinecraftScanner, OutputManager, MinecraftServerInfo
+
+class ScanProgress:
+    """Track scan progress and handle graceful shutdown"""
+    def __init__(self, output_prefix: str):
+        self.output_prefix = output_prefix
+        self.results = []
+        self.total_scanned = 0
+        self.total_online = 0
+        self.interrupted = False
+        
+        # Setup signal handlers for graceful shutdown
+        signal.signal(signal.SIGINT, self.signal_handler)
+        signal.signal(signal.SIGTERM, self.signal_handler)
+    
+    def signal_handler(self, signum, frame):
+        """Handle Ctrl+C gracefully"""
+        print(f"\n🛑 Scan interrupted! Saving {len(self.results)} results...")
+        self.interrupted = True
+        self.save_progress()
+    
+    def add_results(self, batch_results: List[MinecraftServerInfo]):
+        """Add batch results and update counters"""
+        batch_online = 0
+        for result in batch_results:
+            if isinstance(result, MinecraftServerInfo):
+                self.results.append(result)
+                self.total_scanned += 1
+                if result.online:
+                    self.total_online += 1
+                    batch_online += 1
+        return batch_online
+    
+    def save_progress(self):
+        """Save current progress to files"""
+        if not self.results:
+            print("❌ No results to save")
+            return
+        
+        try:
+            output_manager = OutputManager()
+            
+            # Save with timestamp for interrupted scans
+            timestamp = time.strftime("%Y%m%d_%H%M%S")
+            prefix = f"{self.output_prefix}_interrupted_{timestamp}"
+            
+            # JSON output
+            json_file = f"{prefix}.json"
+            output_manager.write_json(self.results, json_file)
+            print(f"💾 Progress saved to {json_file}")
+            
+            # CSV output  
+            csv_file = f"{prefix}.csv"
+            output_manager.write_csv(self.results, csv_file)
+            print(f"💾 Progress saved to {csv_file}")
+            
+            # Human-readable log
+            log_file = f"{prefix}.log"
+            output_manager.write_human_readable(self.results, log_file)
+            print(f"💾 Progress saved to {log_file}")
+            
+            # Online-only results if any found
+            online_results = [r for r in self.results if r.online]
+            if online_results:
+                online_json = f"{prefix}_online_only.json"
+                output_manager.write_json(online_results, online_json)
+                print(f"💾 Online servers saved to {online_json}")
+            
+            print(f"✅ Saved {len(self.results)} results ({len(online_results)} online servers)")
+            
+        except Exception as e:
+            print(f"❌ Error saving progress: {str(e)}")
 
 def read_ip_list(filename: str) -> List[str]:
     """Read list of individual IP addresses from file"""
@@ -147,48 +219,63 @@ Examples:
     # Initialize scanner
     scanner = MinecraftScanner(timeout=args.timeout, max_concurrent=args.rate)
     
+    # Initialize progress tracker
+    progress = ScanProgress(args.output)
+    
     # Perform scanning with progress reporting
     start_time = time.time()
-    results = []
     
-    for i in range(0, total_targets, args.batch_size):
-        batch = targets[i:i + args.batch_size]
-        batch_num = i // args.batch_size + 1
-        total_batches = (total_targets + args.batch_size - 1) // args.batch_size
-        
-        logging.info(f"Processing batch {batch_num}/{total_batches} ({len(batch)} targets)")
-        
-        # Show estimated completion time
-        if i > 0:
-            elapsed = time.time() - start_time
-            rate = i / elapsed
-            remaining = (total_targets - i) / rate
-            eta = time.strftime('%H:%M:%S', time.gmtime(remaining))
-            logging.info(f"  ETA: {eta} ({rate:.1f} targets/sec)")
-        
-        tasks = [scanner.scan_server(ip, port) for ip, port in batch]
-        batch_results = await asyncio.gather(*tasks, return_exceptions=True)
-        
-        # Filter out exceptions and count online servers
-        batch_online = 0
-        for result in batch_results:
-            if isinstance(result, MinecraftServerInfo):
-                results.append(result)
-                if result.online:
-                    batch_online += 1
+    try:
+        for i in range(0, total_targets, args.batch_size):
+            # Check if interrupted
+            if progress.interrupted:
+                break
+                
+            batch = targets[i:i + args.batch_size]
+            batch_num = i // args.batch_size + 1
+            total_batches = (total_targets + args.batch_size - 1) // args.batch_size
+            
+            # Show estimated completion time
+            if i > 0:
+                elapsed = time.time() - start_time
+                rate = i / elapsed
+                remaining = (total_targets - i) / rate
+                eta = time.strftime('%H:%M:%S', time.gmtime(remaining))
+                print(f"📊 Batch {batch_num}/{total_batches} | ETA: {eta} | Rate: {rate:.1f}/sec | MC Servers: {progress.total_online} 🎮")
             else:
-                logging.debug(f"Scan exception: {result}")
-        
-        if batch_online > 0:
-            logging.info(f"  Found {batch_online} online servers in this batch")
+                print(f"📊 Batch {batch_num}/{total_batches} | Starting scan... | MC Servers: 0 🎮")
+            
+            tasks = [scanner.scan_server(ip, port) for ip, port in batch]
+            batch_results = await asyncio.gather(*tasks, return_exceptions=True)
+            
+            # Add results and get online count for this batch
+            batch_online = progress.add_results(batch_results)
+            
+            # Real-time update with Minecraft server count
+            if batch_online > 0:
+                print(f"🎮 +{batch_online} NEW Minecraft servers found! Total: {progress.total_online}")
+            
+            # Log exceptions
+            for result in batch_results:
+                if not isinstance(result, MinecraftServerInfo):
+                    logging.debug(f"Scan exception: {result}")
+    
+    except KeyboardInterrupt:
+        print(f"\n🛑 Ctrl+C detected! Saving progress...")
+        progress.interrupted = True
+        progress.save_progress()
+        return 1
     
     scan_time = time.time() - start_time
-    online_count = sum(1 for r in results if r.online)
+    results = progress.results
+    online_count = progress.total_online
     
-    logging.info(f"Scan completed in {scan_time:.1f} seconds")
-    logging.info(f"Found {online_count} online Minecraft servers out of {len(results)} targets")
-    logging.info(f"Success rate: {online_count/len(results)*100:.2f}%")
-    logging.info(f"Average scan rate: {len(results)/scan_time:.1f} targets/second")
+    print(f"\n🎯 SCAN COMPLETE!")
+    print(f"⏱️  Time: {scan_time:.1f} seconds")
+    print(f"🎮 Minecraft servers found: {online_count}")
+    print(f"📊 Total targets scanned: {len(results)}")
+    print(f"✅ Success rate: {online_count/len(results)*100:.2f}%")
+    print(f"⚡ Average rate: {len(results)/scan_time:.1f} targets/second")
     
     # Show online servers summary
     if online_count > 0:
@@ -201,11 +288,11 @@ Examples:
             versions[version] = versions.get(version, 0) + 1
             total_players += server.players_online
         
-        logging.info(f"Online server statistics:")
-        logging.info(f"  Total players online: {total_players}")
-        logging.info(f"  Version distribution:")
+        print(f"📈 Online server statistics:")
+        print(f"👥 Total players online: {total_players}")
+        print(f"🎯 Version distribution:")
         for version, count in sorted(versions.items(), key=lambda x: x[1], reverse=True):
-            logging.info(f"    {version}: {count} servers")
+            print(f"   {version}: {count} servers")
     
     # Write outputs
     output_manager = OutputManager()
@@ -214,17 +301,17 @@ Examples:
         # JSON output
         json_file = f"{args.output}.json"
         output_manager.write_json(results, json_file)
-        logging.info(f"JSON results written to {json_file}")
+        print(f"💾 JSON results: {json_file}")
         
         # CSV output
         csv_file = f"{args.output}.csv"
         output_manager.write_csv(results, csv_file)
-        logging.info(f"CSV results written to {csv_file}")
+        print(f"💾 CSV results: {csv_file}")
         
         # Human-readable output
         log_file = f"{args.output}.log"
         output_manager.write_human_readable(results, log_file)
-        logging.info(f"Human-readable log written to {log_file}")
+        print(f"💾 Log file: {log_file}")
         
         # Create online-only results
         if online_count > 0:
@@ -232,11 +319,11 @@ Examples:
             
             online_json = f"{args.output}_online_only.json"
             output_manager.write_json(online_results, online_json)
-            logging.info(f"Online-only JSON written to {online_json}")
+            print(f"🎮 Online-only JSON: {online_json}")
             
             online_csv = f"{args.output}_online_only.csv"
             output_manager.write_csv(online_results, online_csv)
-            logging.info(f"Online-only CSV written to {online_csv}")
+            print(f"🎮 Online-only CSV: {online_csv}")
         
     except Exception as e:
         logging.error(f"Error writing output files: {str(e)}")
@@ -249,8 +336,8 @@ if __name__ == "__main__":
         exit_code = asyncio.run(main())
         sys.exit(exit_code)
     except KeyboardInterrupt:
-        logging.info("Scan interrupted by user")
+        print(f"\n🛑 Final interrupt - exiting...")
         sys.exit(1)
     except Exception as e:
-        logging.error(f"Unexpected error: {str(e)}")
+        print(f"❌ Unexpected error: {str(e)}")
         sys.exit(1)
